@@ -1,16 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Syncs local non-PII workspace assets into Neon Postgres workspace_assets:
-- Reference files in data/ (Maturity Scoring Criteria, Tags, tagging_model.pkl, prompts, custom agents)
-- Saved project context via backend.load_project_context()
+Zero-ML sync of local non-PII workspace assets into Neon Postgres workspace_assets:
+- Reference files in data/ (Maturity Scoring Criteria, Tags, tagging_model.pkl, prompts_config.json, custom_agents.json)
 - Policy / reference documents in context_docs/
 Strictly excludes secrets (llm_config.json), Zoho caches, and raw scan Excel workbooks.
 """
 
+import json
 import os
 
-import backend
-import custom_agents
 import workspace_store
 
 EXPLICIT_DATA_REFS = [
@@ -19,6 +17,8 @@ EXPLICIT_DATA_REFS = [
     "Tags.txt",
     "tagging_model.pkl",
     "Map-procurement_filled.txt",
+    "prompts_config.json",
+    "custom_agents.json",
 ]
 
 EXCLUDED_NAMES = {
@@ -31,28 +31,16 @@ def main():
     print("Initialising workspace_assets table and scan_jobs.job_type column...")
     workspace_store.init_workspace_schema()
 
-    _, data_folder, _ = backend.get_paths()
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    data_folder = os.path.join(base_dir, "data")
+    ctx_dir = os.path.join(base_dir, "context_docs")
     uploaded_count = 0
 
-    # 1. Explicit data/ reference files
-    data_candidates = []
     for fname in EXPLICIT_DATA_REFS:
-        fpath = os.path.join(data_folder, fname)
-        if os.path.isfile(fpath):
-            data_candidates.append(fpath)
-
-    # 2. Prompts file & custom agents file resolved directly from your modules
-    for path_fn in (
-        lambda: backend.get_prompts_file(),
-        lambda: custom_agents.get_custom_agents_file(data_folder),
-    ):
-        fpath = path_fn()
-        if fpath and os.path.isfile(fpath) and fpath not in data_candidates:
-            data_candidates.append(fpath)
-
-    for fpath in data_candidates:
-        fname = os.path.basename(fpath)
         if fname.lower() in EXCLUDED_NAMES:
+            continue
+        fpath = os.path.join(data_folder, fname)
+        if not os.path.isfile(fpath):
             continue
         with open(fpath, "rb") as f:
             raw = f.read()
@@ -65,21 +53,23 @@ def main():
         print(f"  [data_ref] {res['filename']} ({res['size_bytes']:,} bytes)")
         uploaded_count += 1
 
-    # 3. Project context text (read via backend.py directly)
-    proj_ctx = backend.load_project_context()
-    if proj_ctx and proj_ctx.strip():
-        res = workspace_store.upsert_asset(
-            asset_group="workspace_meta",
-            filename="project_context.txt",
-            file_bytes=proj_ctx.encode("utf-8"),
-            mime_type="text/plain",
-            updated_by="local_sync",
-        )
-        print(f"  [workspace_meta] {res['filename']} ({res['size_bytes']:,} bytes)")
-        uploaded_count += 1
+        if fname == "prompts_config.json":
+            try:
+                pdata = json.loads(raw.decode("utf-8"))
+                proj_ctx = (pdata.get("_project_context") or "").strip()
+                if proj_ctx:
+                    r_ctx = workspace_store.upsert_asset(
+                        asset_group="workspace_meta",
+                        filename="project_context.txt",
+                        file_bytes=proj_ctx.encode("utf-8"),
+                        mime_type="text/plain",
+                        updated_by="local_sync",
+                    )
+                    print(f"  [workspace_meta] {r_ctx['filename']} ({r_ctx['size_bytes']:,} bytes)")
+                    uploaded_count += 1
+            except Exception as exc:
+                print(f"  [warn] Could not parse _project_context from prompts_config.json: {exc}")
 
-    # 4. Context documents (PDFs / DOCX / TXT in context_docs/)
-    ctx_dir = backend.get_context_docs_dir()
     if os.path.isdir(ctx_dir):
         for fname in sorted(os.listdir(ctx_dir)):
             fpath = os.path.join(ctx_dir, fname)

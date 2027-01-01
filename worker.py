@@ -1,441 +1,436 @@
 # -*- coding: utf-8 -*-
 """
-Horizon Scanner Toolkit - Headless Cloud Scan Worker (GitHub Actions + Neon Postgres)
-Executes queued scan_jobs using the full dual-embedding + Clinical BM25 + Cross-Encoder
-retrieval stack, cloud LLM curation, optional reviews, and .xlsx/.docx/.pptx packaging.
+HorScope - Unified Headless Cloud Worker (GitHub Actions + Neon Postgres)
+Hydrates the Neon shared innovation pool and workspace assets onto the runner,
+executes the exact desktop backend.py pipeline for all 10 job types, and writes
+all produced artifacts (.xlsx, .docx, .pptx, charts) back to Neon scan_artifacts.
 """
 
 import argparse
-import io
+import json
+import mimetypes
 import os
+import shutil
 import sys
 import traceback
 
-import hdbscan
-import numpy as np
 import pandas as pd
-from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
-from sentence_transformers import CrossEncoder, SentenceTransformer
 
 import backend
 import db_store
-import groq_discovery
 import llm_client
 import report_packager
 import retrieval_engine
-import review_agent
+import workspace_store
 
 
-def _build_excel_bytes(shortlist, borderline, excluded, unprocessed, plan_df, core_cols):
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        shortlist.to_excel(writer, sheet_name="Curated_Shortlist", index=False)
-        borderline.to_excel(writer, sheet_name="Borderline_Review", index=False)
-        excluded.to_excel(writer, sheet_name="Excluded_Audit", index=False)
-        if not unprocessed.empty:
-            unprocessed.to_excel(writer, sheet_name="Unprocessed_Remaining", index=False)
-        plan_df.to_excel(writer, sheet_name="Search_Plan", index=False)
+def _configure_worker_llm(jcfg, data_dir):
+    """Writes runner-local data/llm_config.json combining job role routing with GitHub Actions secrets."""
+    os.makedirs(data_dir, exist_ok=True)
+    cfg = dict(llm_client.DEFAULT_LLM_CONFIG)
 
-    buf.seek(0)
-    wb = load_workbook(buf)
-    ws = wb["Curated_Shortlist"]
-    if len(shortlist) > 0:
-        if "AI Relevance Score" in shortlist.columns:
-            col_idx = list(shortlist.columns).index("AI Relevance Score") + 1
-            backend.apply_color_scale(ws, get_column_letter(col_idx), (0, 100))
-        for sc in ("Score (Base Model)", "Score (Trained Model)"):
-            if sc in shortlist.columns:
-                col_idx = list(shortlist.columns).index(sc) + 1
-                backend.apply_color_scale(ws, get_column_letter(col_idx), (0.3, 0.7))
-        backend.highlight_missing_cells(ws, shortlist, core_cols)
+    for key in (
+        "reasoning_provider",
+        "reasoning_model",
+        "fast_provider",
+        "fast_model",
+        "web_provider",
+        "web_model",
+    ):
+        if jcfg.get(key):
+            cfg[key] = jcfg[key]
 
-    final_buf = io.BytesIO()
-    wb.save(final_buf)
-    return final_buf.getvalue()
+    if os.environ.get("GROQ_API_KEY"):
+        cfg["groq_api_key"] = os.environ["GROQ_API_KEY"].strip()
+    if os.environ.get("GEMINI_API_KEY"):
+        cfg["gemini_api_key"] = os.environ["GEMINI_API_KEY"].strip()
+    elif os.environ.get("GOOGLE_API_KEY"):
+        cfg["gemini_api_key"] = os.environ["GOOGLE_API_KEY"].strip()
+    if os.environ.get("HF_TOKEN"):
+        cfg["hf_api_key"] = os.environ["HF_TOKEN"].strip()
+
+    with open(os.path.join(data_dir, "llm_config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+    return cfg
 
 
-def _load_worker_models(log):
-    log("Loading base embedder (all-MiniLM-L6-v2) and Cross-Encoder (ms-marco-MiniLM-L-6-v2)...")
-    base_model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
-    cross_model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", device="cpu")
+def _hydrate_trained_model_if_configured(exec_dir, log):
+    repo_id = (os.environ.get("TRAINED_MODEL_REPO") or "").strip()
+    target_dir = os.path.join(exec_dir, "trained_model")
+    if not repo_id or os.path.isdir(target_dir):
+        return
+    from huggingface_hub import snapshot_download
 
-    trained_repo = (os.environ.get("TRAINED_MODEL_REPO") or "").strip()
-    if trained_repo:
-        log(f"Loading fine-tuned model from Hugging Face Hub: {trained_repo}")
-        hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
-        trained_model = SentenceTransformer(trained_repo, device="cpu", token=hf_token)
-    elif os.path.exists("trained_model"):
-        log("Loading local trained_model directory.")
-        trained_model = SentenceTransformer("trained_model", device="cpu")
-    else:
-        trained_model = base_model
+    log(f"Downloading fine-tuned trained_model from Hugging Face Hub: {repo_id}")
+    hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+    snapshot_download(repo_id=repo_id, local_dir=target_dir, token=hf_token)
 
-    return base_model, trained_model, cross_model
+
+def _hydrate_job_inputs(job_id, jcfg, data_dir, output_dir, log):
+    """
+    Hydrates any job-scoped uploaded inputs (workspace_assets group='job_input')
+    and any referenced completed scan artifact (source_job_id) into output/.
+    Also copies reference criteria workbooks into output/ where Libra expects them.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Copy Maturity Scoring Criteria.xlsx into output/ if present in data/
+    crit_src = os.path.join(data_dir, "Maturity Scoring Criteria.xlsx")
+    if os.path.isfile(crit_src):
+        shutil.copy2(crit_src, os.path.join(output_dir, "Maturity Scoring Criteria.xlsx"))
+
+    # Hydrate Excel workbook from a referenced completed Registry job
+    source_job_id = (jcfg.get("source_job_id") or "").strip()
+    hydrated_source_file = ""
+    if source_job_id:
+        arts = db_store.list_scan_artifacts(source_job_id)
+        xl_art = next((a for a in arts if a["artifact_type"] == "excel_workbook"), None)
+        if xl_art is None:
+            raise ValueError(f"Referenced source scan '{source_job_id}' has no Excel workbook artifact.")
+        blob = db_store.get_scan_artifact_bytes(xl_art["id"])
+        safe_name = os.path.basename(blob["filename"])
+        out_path = os.path.join(output_dir, safe_name)
+        with open(out_path, "wb") as f:
+            f.write(blob["file_bytes"])
+        hydrated_source_file = safe_name
+        log(f"Hydrated source scan artifact into output/{safe_name}")
+
+    # Hydrate any ad-hoc uploaded files scoped to this job_id
+    prefix = f"{job_id}/"
+    job_assets = workspace_store.list_assets(asset_group="job_input", prefix=prefix)
+    for row in job_assets:
+        blob = workspace_store.get_asset_bytes("job_input", row["filename"])
+        if not blob:
+            continue
+        bare_name = row["filename"][len(prefix) :]
+        safe_name = os.path.basename(bare_name)
+        out_path = os.path.join(output_dir, safe_name)
+        with open(out_path, "wb") as f:
+            f.write(blob["file_bytes"])
+        log(f"Hydrated uploaded job input into output/{safe_name}")
+
+    return hydrated_source_file
+
+
+def _hydrate_pool_into_backend_cache(log):
+    df_pool = db_store.export_pool_dataframe(visibility="shared_pool")
+    if df_pool.empty:
+        raise ValueError("Shared innovation pool in Neon Postgres is empty. Seed or upload scans first.")
+    df_pool["Combined Text"] = df_pool.apply(retrieval_engine.build_semantic_core_text, axis=1)
+    df_pool = df_pool[df_pool["Combined Text"].str.len() > 5].reset_index(drop=True)
+    backend.SYSTEM_CACHE["df"] = df_pool
+    log(f"Loaded {len(df_pool):,} shared innovations from Neon into backend.SYSTEM_CACHE.")
+    return df_pool
+
+
+def _snapshot_output_dir(output_dir):
+    snap = {}
+    if not os.path.isdir(output_dir):
+        return snap
+    for fname in os.listdir(output_dir):
+        fpath = os.path.join(output_dir, fname)
+        if os.path.isfile(fpath):
+            st_res = os.stat(fpath)
+            snap[fname] = (st_res.st_mtime_ns, st_res.st_size)
+    return snap
+
+
+def _collect_and_save_artifacts(job_id, output_dir, before_snap, log):
+    saved = []
+    primary_xl_path = None
+    has_docx = False
+    has_pptx = False
+
+    if not os.path.isdir(output_dir):
+        return saved, primary_xl_path, has_docx, has_pptx
+
+    changed_files = []
+    for fname in sorted(os.listdir(output_dir)):
+        fpath = os.path.join(output_dir, fname)
+        if not os.path.isfile(fpath) or fname.startswith("~"):
+            continue
+        st_res = os.stat(fpath)
+        sig = (st_res.st_mtime_ns, st_res.st_size)
+        if before_snap.get(fname) != sig:
+            changed_files.append((fname, fpath))
+
+    xl_claimed = False
+    docx_claimed = False
+    pptx_claimed = False
+
+    for fname, fpath in changed_files:
+        ext = os.path.splitext(fname)[1].lower()
+        with open(fpath, "rb") as f:
+            raw = f.read()
+
+        if ext == ".xlsx" and not xl_claimed:
+            art_type = "excel_workbook"
+            mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            xl_claimed = True
+            primary_xl_path = fpath
+        elif ext == ".docx" and not docx_claimed:
+            art_type = "docx_briefing"
+            mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            docx_claimed = True
+            has_docx = True
+        elif ext == ".pptx" and not pptx_claimed:
+            art_type = "pptx_deck"
+            mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            pptx_claimed = True
+            has_pptx = True
+        else:
+            art_type = f"file:{fname}"
+            mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+
+        res = db_store.save_scan_artifact(
+            job_id=job_id,
+            artifact_type=art_type,
+            filename=fname,
+            mime_type=mime,
+            file_bytes=raw,
+        )
+        saved.append(res)
+        log(f"Saved artifact [{art_type}] {fname} ({len(raw):,} bytes) to Neon.")
+
+    return saved, primary_xl_path, has_docx, has_pptx
+
+
+def _extract_counts_and_package_reports(job, primary_xl_path, has_docx, has_pptx, llm_cfg, log):
+    counts = {}
+    if not primary_xl_path or not os.path.isfile(primary_xl_path):
+        return counts
+
+    xl = pd.ExcelFile(primary_xl_path)
+    sheets = {s: xl.parse(s) for s in xl.sheet_names}
+
+    shortlist = sheets.get("Curated_Shortlist")
+    if shortlist is None and sheets:
+        shortlist = sheets[next(iter(sheets.keys()))]
+    borderline = sheets.get("Borderline_Review")
+    excluded = sheets.get("Excluded_Audit")
+    unprocessed = sheets.get("Unprocessed_Remaining")
+
+    counts = {
+        "included": int(len(shortlist)) if shortlist is not None else 0,
+        "borderline": int(len(borderline)) if borderline is not None else 0,
+        "excluded": int(len(excluded)) if excluded is not None else 0,
+        "unprocessed": int(len(unprocessed)) if unprocessed is not None else 0,
+    }
+
+    job_type = job.get("job_type") or "ai_discovery"
+    if job_type in ("ai_discovery", "scorpio") and shortlist is not None and not shortlist.empty:
+        if not has_docx or not has_pptx:
+            jcfg = job.get("job_config") or {}
+            pack = report_packager.package_scan_deliverables(
+                title=job["title"],
+                brief=job["commissioning_brief"],
+                shortlist_df=shortlist,
+                borderline_df=borderline,
+                excluded_df=excluded,
+                clarification_questions=jcfg.get("clarification_questions"),
+                use_llm_summary=(job_type == "ai_discovery" and counts["unprocessed"] == 0),
+                provider=llm_cfg["reasoning_provider"],
+                model=llm_cfg["reasoning_model"],
+                log_callback=log,
+            )
+            slug = job["slug"]
+            if not has_docx:
+                db_store.save_scan_artifact(
+                    job_id=str(job["id"]),
+                    artifact_type="docx_briefing",
+                    filename=f"{slug}_Briefing.docx",
+                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    file_bytes=pack["docx_bytes"],
+                )
+            if not has_pptx:
+                db_store.save_scan_artifact(
+                    job_id=str(job["id"]),
+                    artifact_type="pptx_deck",
+                    filename=f"{slug}_Deck.pptx",
+                    mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    file_bytes=pack["pptx_bytes"],
+                )
+            counts["web_discovered"] = int(pack["metrics"]["web_found"])
+            counts["reviews_enriched"] = int(pack["metrics"]["reviews_present"])
+
+    return counts
 
 
 def execute_job(job_id):
     llm_client.reset_session_token_usage()
+    backend.reset_process_state()
+
     job = db_store.get_scan_job(job_id=job_id)
     if job is None:
         raise ValueError(f"Scan job '{job_id}' not found in Neon Postgres.")
 
-    def progress(pct, msg):
-        print(f"[{pct:3d}%] {msg}", flush=True)
-        usage = llm_client.get_session_token_usage()
-        db_store.update_scan_job_progress(
-            job_id=job_id,
-            progress_pct=pct,
-            progress_message=msg,
-            tokens_used=usage["total_tokens"],
-        )
+    job_type = (job.get("job_type") or "ai_discovery").strip()
+    jcfg = dict(job.get("job_config") or {})
+    last_pct = {"val": 0}
 
     def log(msg):
         print(msg, flush=True)
 
+    def progress(frac):
+        pct = max(5, min(95, int(float(frac) * 100)))
+        if pct != last_pct["val"]:
+            last_pct["val"] = pct
+            usage = llm_client.get_session_token_usage()
+            db_store.update_scan_job_progress(
+                job_id=job_id,
+                progress_pct=pct,
+                tokens_used=usage["total_tokens"],
+            )
+
     db_store.update_scan_job_progress(
         job_id=job_id,
         status="running",
-        progress_pct=2,
-        progress_message="Worker booted on GitHub Actions",
+        progress_pct=3,
+        progress_message=f"Booting worker for job_type='{job_type}'...",
         mark_started=True,
     )
 
     try:
-        jcfg = dict(job.get("job_config") or {})
-        defaults = llm_client.DEFAULT_LLM_CONFIG
+        exec_dir, data_dir, output_dir = backend.get_paths()
+        ctx_dir = backend.get_context_docs_dir()
 
-        r_provider = jcfg.get("reasoning_provider", defaults["reasoning_provider"])
-        r_model = jcfg.get("reasoning_model", defaults["reasoning_model"])
-        f_provider = jcfg.get("fast_provider", defaults["fast_provider"])
-        f_model = jcfg.get("fast_model", defaults["fast_model"])
-        w_provider = jcfg.get("web_provider", defaults["web_provider"])
-        w_model = jcfg.get("web_model", defaults["web_model"])
-
+        llm_cfg = _configure_worker_llm(jcfg, data_dir)
         engines_used = {
-            "reasoning": f"{r_provider} / {r_model}",
-            "fast": f"{f_provider} / {f_model}",
-            "web": f"{w_provider} / {w_model}",
+            "reasoning": f"{llm_cfg['reasoning_provider']} / {llm_cfg['reasoning_model']}",
+            "fast": f"{llm_cfg['fast_provider']} / {llm_cfg['fast_model']}",
+            "web": f"{llm_cfg['web_provider']} / {llm_cfg['web_model']}",
         }
-        db_store.update_scan_job_progress(job_id=job_id, engines_used=engines_used)
-
-        top_n = int(jcfg.get("top_n", 20))
-        pool_size = int(jcfg.get("pool_size", 45))
-        batch_size = int(jcfg.get("batch_size", 10))
-        enable_web = bool(jcfg.get("enable_web_discovery", False))
-        enable_pass2 = bool(jcfg.get("enable_pass2_expansion", False))
-        enable_reviews = bool(jcfg.get("enable_reviews", False))
-        enable_clustering = bool(jcfg.get("clustering", True))
-        deduplicate = bool(jcfg.get("deduplicate", True))
-        high_accuracy = bool(jcfg.get("high_accuracy", True))
-        clarification_qs = list(jcfg.get("clarification_questions") or [])
-
-        title = job["title"]
-        brief = job["commissioning_brief"]
-        exclusions = job.get("exclusion_rules") or ""
-        metadata_filters = job.get("metadata_filters") or {}
-
-        # 1. Load shared pool from Neon
-        progress(8, "Exporting shared innovation pool from Neon Postgres...")
-        df_pool = db_store.export_pool_dataframe(visibility="shared_pool")
-        if df_pool.empty:
-            raise ValueError("Shared innovation pool in Neon Postgres is empty. Upload or seed scans first.")
-
-        base_model, trained_model, cross_model = _load_worker_models(log)
-
-        progress(18, f"Encoding {len(df_pool):,} innovations (windowed dense + Clinical BM25)...")
-        texts = df_pool["Combined Text"].fillna("").tolist()
-        base_embs = retrieval_engine.encode_long_texts(base_model, texts)
-        trained_embs = (
-            base_embs.copy()
-            if trained_model is base_model
-            else retrieval_engine.encode_long_texts(trained_model, texts)
-        )
-        bm25_idx = retrieval_engine.build_bm25_index(texts)
-
-        system_cache = {
-            "df": df_pool,
-            "base_model": base_model,
-            "trained_model": trained_model,
-            "cross_model": cross_model,
-            "base_embeddings": base_embs,
-            "trained_embeddings": trained_embs,
-            "bm25_index": bm25_idx,
-        }
-
-        # 2. Multi-Query Decomposition
-        progress(28, f"Stage 1/5: Decomposing brief into 6 axes ({r_provider} / {r_model})...")
-        search_plan = groq_discovery.decompose_brief_to_queries(
-            provider=r_provider,
-            model=r_model,
-            brief=brief,
-            exclusion_rules=exclusions,
-            log_callback=log,
-        )
-        db_store.update_scan_job_progress(job_id=job_id, search_plan=search_plan)
-
-        # 3. Hybrid FAISS + BM25 RRF + Pre-Curation Cross-Encoder
-        progress(38, f"Stage 2/5: Hybrid FAISS + BM25 RRF retrieval & reranking (pool={pool_size})...")
-        candidates = retrieval_engine.hybrid_rrf_retrieve(
-            system_cache=system_cache,
-            brief=brief,
-            search_queries=search_plan["search_queries"],
-            pool_size=pool_size,
-            metadata_filters=metadata_filters,
-            deduplicate=deduplicate,
-            high_accuracy=high_accuracy,
-        )
-        if candidates is None or candidates.empty:
-            raise ValueError("Zero internal candidates matched the search and metadata filters.")
-
-        # 4. Optional Live Web Discovery
-        if enable_web:
-            progress(48, f"Stage 3/5: Live web discovery ({w_provider} / {w_model})...")
-            existing_names = candidates["Company name"].dropna().astype(str).tolist()
-            web_df = groq_discovery.discover_external_innovations(
-                web_provider=w_provider,
-                web_model=w_model,
-                extract_provider=r_provider,
-                extract_model=r_model,
-                brief=brief,
-                search_plan=search_plan,
-                existing_company_names=existing_names,
-                log_callback=log,
-            )
-            if not web_df.empty:
-                candidates = pd.concat([candidates, web_df], ignore_index=True)
-
-        # 5. Batch AI Curation (with partial checkpoint support)
-        progress(58, f"Stage 4/5: Curating {len(candidates)} candidates ({f_provider} / {f_model})...")
-        curated, partial_err = groq_discovery.curate_candidates_batch(
-            provider=f_provider,
-            model=f_model,
-            brief=brief,
-            search_plan=search_plan,
-            candidates_df=candidates,
-            batch_size=batch_size,
-            log_callback=log,
+        db_store.update_scan_job_progress(
+            job_id=job_id,
+            progress_pct=8,
+            progress_message="Hydrating Neon workspace assets & shared innovation pool...",
+            engines_used=engines_used,
         )
 
-        # Optional Pass 2 Expansion
-        pass2_queries = []
-        if enable_pass2 and partial_err is None:
-            winners = curated[curated["AI Decision"] == "Include"]
-            if len(winners) > 0:
-                progress(70, f"Pass 2 expansion: mining {len(winners)} winners for missed angles...")
-                try:
-                    pass2_queries = groq_discovery.expand_queries_from_winners(
-                        provider=r_provider,
-                        model=r_model,
-                        brief=brief,
-                        included_df=winners,
-                        existing_queries=search_plan["search_queries"],
-                        log_callback=log,
-                    )
-                    p2_cands = retrieval_engine.hybrid_rrf_retrieve(
-                        system_cache=system_cache,
-                        brief=brief,
-                        search_queries=pass2_queries,
-                        pool_size=max(15, pool_size // 2),
-                        metadata_filters=metadata_filters,
-                        deduplicate=deduplicate,
-                        high_accuracy=high_accuracy,
-                    )
-                    if p2_cands is not None and not p2_cands.empty:
-                        seen = set(curated["Company name"].dropna().astype(str).str.strip().str.lower())
-                        p2_new = p2_cands[
-                            ~p2_cands["Company name"].fillna("").astype(str).str.strip().str.lower().isin(seen)
-                        ].reset_index(drop=True)
-                        if not p2_new.empty:
-                            p2_new["Source Origin"] = "Internal Database (Pass 2)"
-                            p2_cur, p2_err = groq_discovery.curate_candidates_batch(
-                                provider=f_provider,
-                                model=f_model,
-                                brief=brief,
-                                search_plan=search_plan,
-                                candidates_df=p2_new,
-                                batch_size=batch_size,
-                                log_callback=log,
-                            )
-                            if p2_cur is not None:
-                                curated = pd.concat([curated, p2_cur], ignore_index=True)
-                            if p2_err is not None:
-                                partial_err = p2_err
-                except (
-                    llm_client.TokenQuotaExhaustedError,
-                    llm_client.ContextBudgetExceededError,
-                    llm_client.OutputTruncatedError,
-                ) as exc:
-                    partial_err = exc
+        workspace_store.hydrate_workspace_to_disk(data_dir=data_dir, context_docs_dir=ctx_dir)
+        _hydrate_trained_model_if_configured(exec_dir, log)
+        hydrated_source_file = _hydrate_job_inputs(job_id, jcfg, data_dir, output_dir, log)
 
-        curated = curated.sort_values(
-            by=["AI Relevance Score", "Cross-Encoder Score", "RRF Score"],
-            ascending=[False, False, False],
-            na_position="last",
-        ).reset_index(drop=True)
+        # Hydrate Neon innovation pool for all jobs that query or reference the internal database
+        if job_type in ("ai_discovery", "scorpio", "cancer", "micro_report"):
+            _hydrate_pool_into_backend_cache(log)
 
-        shortlist = curated[curated["AI Decision"] == "Include"].head(top_n).copy().reset_index(drop=True)
-        overflow = curated[curated["AI Decision"] == "Include"].iloc[top_n:].copy()
-        borderline = pd.concat(
-            [overflow, curated[curated["AI Decision"] == "Borderline"]],
-            ignore_index=True,
-        )
-        excluded = curated[curated["AI Decision"] == "Exclude"].copy().reset_index(drop=True)
-        unprocessed = curated[
-            curated["AI Decision"].astype(str).str.startswith("Unprocessed")
-        ].copy().reset_index(drop=True)
+        before_snap = _snapshot_output_dir(output_dir)
 
-        if enable_clustering and len(shortlist) >= 2:
-            cl_embs = retrieval_engine.encode_long_texts(
-                trained_model, shortlist["Combined Text"].fillna("").tolist()
-            )
-            shortlist["Cluster ID"] = hdbscan.HDBSCAN(min_cluster_size=2, metric="euclidean").fit_predict(cl_embs)
-
-        # 6. Optional Public User Reviews on Included Shortlist
-        reviews_done = 0
-        if enable_reviews and not shortlist.empty and partial_err is None:
-            progress(78, f"Auditing public user & clinician reviews for {len(shortlist)} shortlisted rows...")
-            for col in review_agent.REVIEW_OUTPUT_COLUMNS:
-                shortlist[col] = ""
-            rev_cfg = {
-                "fast_provider": f_provider,
-                "fast_model": f_model,
-                "reasoning_provider": r_provider,
-                "reasoning_model": r_model,
-                "web_provider": w_provider,
-                "web_model": w_model,
-                "enable_apple_store": True,
-                "enable_google_play": True,
-                "enable_web_reviews": True,
-                "max_store_reviews": 20,
-            }
-            for i in range(len(shortlist)):
-                cname = str(shortlist.at[i, "Company name"] or "").strip()
-                pname = str(shortlist.at[i, "Product Name"] or "").strip() if "Product Name" in shortlist.columns else ""
-                desc = str(shortlist.at[i, "Description"] or "").strip() if "Description" in shortlist.columns else ""
-                try:
-                    audit = review_agent.run_single_company_review_audit(
-                        company_name=cname,
-                        product_name=pname,
-                        description=desc,
-                        config=rev_cfg,
-                        log_callback=log,
-                    )
-                    for col, val in audit.items():
-                        shortlist.at[i, col] = val
-                    reviews_done += 1
-                except (
-                    llm_client.TokenQuotaExhaustedError,
-                    llm_client.ContextBudgetExceededError,
-                    llm_client.OutputTruncatedError,
-                ) as exc:
-                    partial_err = exc
-                    log(f"Review audit halted at row {i + 1} due to token/quota limit: {exc}")
-                    break
-
-        # 7. Assemble Clean Export Frames & Deliverables
-        core_cols = [c for c in db_store.CANONICAL_DB_FIELDS.values() if c in df_pool.columns]
-        ai_cols = [
-            "Source Origin",
-            "AI Decision",
-            "AI Relevance Score",
-            "AI Curation Rationale",
-            "AI Matched Axes",
-            "Missing Critical Fields",
-            "RRF Score",
-            "BM25 Score",
-            "Score (Base Model)",
-            "Score (Trained Model)",
-            "Cross-Encoder Score",
-            "Source URL",
-        ]
-        if "Cluster ID" in shortlist.columns:
-            ai_cols.append("Cluster ID")
-        rev_cols = [c for c in review_agent.REVIEW_OUTPUT_COLUMNS if c in shortlist.columns]
-
-        sl_cols = [c for c in (core_cols + ai_cols + rev_cols) if c in shortlist.columns]
-        au_cols = [c for c in (core_cols + ai_cols) if c in borderline.columns]
-        un_cols = [c for c in (core_cols + ai_cols) if c in unprocessed.columns]
-
-        shortlist_export = shortlist[sl_cols].loc[:, ~shortlist[sl_cols].columns.duplicated()]
-        borderline_export = borderline[au_cols].loc[:, ~borderline[au_cols].columns.duplicated()]
-        excluded_export = excluded[au_cols].loc[:, ~excluded[au_cols].columns.duplicated()]
-        unprocessed_export = unprocessed[un_cols].loc[:, ~unprocessed[un_cols].columns.duplicated()] if not unprocessed.empty else pd.DataFrame()
-
-        plan_rows = [
-            {"Category": "Scan Title", "Detail": title},
-            {"Category": "Domain Summary", "Detail": search_plan["domain_summary"]},
-            {"Category": "Reasoning Engine", "Detail": engines_used["reasoning"]},
-            {"Category": "Curator Engine", "Detail": engines_used["fast"]},
-            {"Category": "Run Status", "Detail": f"PARTIAL ({partial_err})" if partial_err else "COMPLETE"},
-        ]
-        for q in search_plan["search_queries"]:
-            plan_rows.append({"Category": f"Pass 1 Query ({q['axis']})", "Detail": q["query"]})
-        for q in pass2_queries:
-            plan_rows.append({"Category": f"Pass 2 Query ({q['axis']})", "Detail": q["query"]})
-        for inc in search_plan["inclusion_criteria"]:
-            plan_rows.append({"Category": "Inclusion Criterion", "Detail": inc})
-        for exc in search_plan["exclusion_criteria"]:
-            plan_rows.append({"Category": "Exclusion Criterion", "Detail": exc})
-        plan_df = pd.DataFrame(plan_rows)
-
-        progress(88, "Stage 5/5: Packaging Excel workbook, Word briefing (.docx), and PowerPoint deck (.pptx)...")
+        # Resolve target/scan filename from job_config or hydrated source artifact
         slug = job["slug"]
-        xlsx_bytes = _build_excel_bytes(
-            shortlist_export, borderline_export, excluded_export, unprocessed_export, plan_df, core_cols
-        )
-        db_store.save_scan_artifact(
+        resolved_cfg = dict(jcfg)
+
+        db_store.update_scan_job_progress(
             job_id=job_id,
-            artifact_type="excel_workbook",
-            filename=f"{slug}.xlsx",
-            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            file_bytes=xlsx_bytes,
+            progress_pct=15,
+            progress_message=f"Executing backend pipeline: {job_type}...",
         )
 
-        pack = report_packager.package_scan_deliverables(
-            title=title,
-            brief=brief,
-            shortlist_df=shortlist_export,
-            borderline_df=borderline_export,
-            excluded_df=excluded_export,
-            search_plan=search_plan,
-            clarification_questions=clarification_qs,
-            use_llm_summary=(partial_err is None),
-            provider=r_provider,
-            model=r_model,
-            log_callback=log,
-        )
-        db_store.save_scan_artifact(
+        if job_type == "ai_discovery":
+            resolved_cfg.setdefault("query", job["commissioning_brief"])
+            resolved_cfg.setdefault("exclusion_rules", job.get("exclusion_rules") or "")
+            resolved_cfg.setdefault("metadata_filters", job.get("metadata_filters") or {})
+            resolved_cfg.setdefault("filename", f"{slug}.xlsx")
+            resolved_cfg.setdefault("top_n", "20")
+            resolved_cfg.setdefault("pool_size", "45")
+            resolved_cfg.setdefault("batch_size", "10")
+            resolved_cfg.setdefault("clustering", True)
+            resolved_cfg.setdefault("deduplicate", True)
+            resolved_cfg.setdefault("high_accuracy", True)
+            resolved_cfg.setdefault("fill_gaps", False)
+            resolved_cfg.setdefault("highlight_missing", True)
+            resolved_cfg.setdefault("columns", "")
+            backend.run_ai_discovery_scan(resolved_cfg, log, progress)
+
+        elif job_type == "scorpio":
+            resolved_cfg.setdefault("query", job["commissioning_brief"])
+            resolved_cfg.setdefault("metadata_filters", job.get("metadata_filters") or {})
+            resolved_cfg.setdefault("filename", f"{slug}.xlsx")
+            resolved_cfg.setdefault("top_n", "20")
+            resolved_cfg.setdefault("clustering", True)
+            resolved_cfg.setdefault("deduplicate", True)
+            resolved_cfg.setdefault("high_accuracy", True)
+            resolved_cfg.setdefault("fill_gaps", False)
+            resolved_cfg.setdefault("highlight_missing", True)
+            resolved_cfg.setdefault("columns", "")
+            backend.run_scorpio(resolved_cfg, log, progress)
+
+        elif job_type == "cancer":
+            if hydrated_source_file and not resolved_cfg.get("target_file"):
+                resolved_cfg["target_file"] = hydrated_source_file
+            backend.run_gap_filler(resolved_cfg, log, progress)
+
+        elif job_type == "libra":
+            if hydrated_source_file and not resolved_cfg.get("scan_file"):
+                resolved_cfg["scan_file"] = hydrated_source_file
+            resolved_cfg.setdefault("criteria_file", "Maturity Scoring Criteria.xlsx")
+            resolved_cfg.setdefault("mode", "Score Companies")
+            backend.run_company_rank(resolved_cfg, log, progress)
+
+        elif job_type == "sagittarius":
+            if hydrated_source_file and not resolved_cfg.get("filename"):
+                resolved_cfg["filename"] = hydrated_source_file
+            backend.run_theme_analysis(resolved_cfg, log, progress)
+
+        elif job_type == "user_reviews":
+            if hydrated_source_file and not resolved_cfg.get("target_file"):
+                resolved_cfg["target_file"] = hydrated_source_file
+            backend.run_review_enrichment(resolved_cfg, log, progress)
+
+        elif job_type == "macro_report":
+            if hydrated_source_file and not resolved_cfg.get("scan_file"):
+                resolved_cfg["scan_file"] = hydrated_source_file
+            backend.run_landscape_intelligence(resolved_cfg, log, progress)
+
+        elif job_type == "micro_report":
+            backend.run_company_deep_dive(resolved_cfg, log, progress)
+
+        elif job_type == "custom_agent_pipeline":
+            if hydrated_source_file and not resolved_cfg.get("scan_file"):
+                resolved_cfg["scan_file"] = hydrated_source_file
+            backend.run_custom_agent_pipeline(resolved_cfg, log, progress)
+
+        elif job_type == "saved_custom_agent":
+            if hydrated_source_file and not resolved_cfg.get("scan_filename"):
+                resolved_cfg["scan_filename"] = hydrated_source_file
+            backend.run_saved_custom_agent_pipeline(resolved_cfg, log, progress)
+
+        else:
+            raise ValueError(f"Unsupported job_type: '{job_type}'")
+
+        db_store.update_scan_job_progress(
             job_id=job_id,
-            artifact_type="docx_briefing",
-            filename=f"{slug}_Briefing.docx",
-            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            file_bytes=pack["docx_bytes"],
+            progress_pct=92,
+            progress_message="Saving output deliverables to Neon Postgres...",
         )
-        db_store.save_scan_artifact(
+        saved_arts, primary_xl_path, has_docx, has_pptx = _collect_and_save_artifacts(
             job_id=job_id,
-            artifact_type="pptx_deck",
-            filename=f"{slug}_Deck.pptx",
-            mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            file_bytes=pack["pptx_bytes"],
+            output_dir=output_dir,
+            before_snap=before_snap,
+            log=log,
+        )
+        if not saved_arts:
+            raise RuntimeError(
+                f"Backend job '{job_type}' finished without writing any output files to output/."
+            )
+
+        counts = _extract_counts_and_package_reports(
+            job=job,
+            primary_xl_path=primary_xl_path,
+            has_docx=has_docx,
+            has_pptx=has_pptx,
+            llm_cfg=llm_cfg,
+            log=log,
         )
 
         usage = llm_client.get_session_token_usage()
-        counts_summary = {
-            "included": int(len(shortlist_export)),
-            "borderline": int(len(borderline_export)),
-            "excluded": int(len(excluded_export)),
-            "unprocessed": int(len(unprocessed_export)),
-            "web_discovered": int(pack["metrics"]["web_found"]),
-            "reviews_enriched": int(reviews_done),
-        }
-
-        final_status = "partial_checkpoint" if (partial_err is not None or not unprocessed_export.empty) else "completed"
-        final_msg = (
-            f"Partial checkpoint saved ({counts_summary['included']} included, {counts_summary['unprocessed']} unprocessed)"
-            if final_status == "partial_checkpoint"
-            else f"Completed: {counts_summary['included']} included | {counts_summary['borderline']} borderline"
+        is_partial = bool(counts.get("unprocessed", 0) > 0) or any(
+            "_partial" in a["filename"].lower() for a in saved_arts
         )
+        final_status = "partial_checkpoint" if is_partial else "completed"
+        final_msg = f"Completed [{job_type}]: {len(saved_arts)} artifact(s) saved"
 
         db_store.update_scan_job_progress(
             job_id=job_id,
@@ -443,8 +438,8 @@ def execute_job(job_id):
             progress_pct=100,
             progress_message=final_msg,
             tokens_used=usage["total_tokens"],
-            counts_summary=counts_summary,
-            error_message=str(partial_err) if partial_err else "",
+            counts_summary=counts,
+            error_message="",
             mark_completed=True,
         )
         print(f"DONE [{final_status}] {final_msg} | Tokens: {usage['total_tokens']:,}", flush=True)
@@ -456,7 +451,7 @@ def execute_job(job_id):
         db_store.update_scan_job_progress(
             job_id=job_id,
             status="failed",
-            progress_message="Worker failed",
+            progress_message=f"Worker failed ({job_type})",
             tokens_used=usage["total_tokens"],
             error_message=err_str[:1200],
             mark_completed=True,
@@ -465,7 +460,7 @@ def execute_job(job_id):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HorScope Cloud Async Scan Worker")
+    parser = argparse.ArgumentParser(description="HorScope Unified Cloud Worker")
     parser.add_argument("--job-id", required=True, help="UUID of scan_jobs row in Neon Postgres")
     args = parser.parse_args()
     execute_job(args.job_id)

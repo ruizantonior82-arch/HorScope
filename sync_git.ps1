@@ -13,7 +13,7 @@ if (-not (Test-Path ".git")) {
 }
 
 Write-Host "Checking Python syntax across all modules..." -ForegroundColor Cyan
-$pyFiles = Get-ChildItem -Filter "*.py" | Select-Object -ExpandProperty Name
+$pyFiles = Get-ChildItem -Recurse -Filter "*.py" | Where-Object { $_.FullName -notmatch "\\__pycache__\\" } | Select-Object -ExpandProperty FullName
 python -m py_compile $pyFiles
 Write-Host "Syntax check passed for $($pyFiles.Count) file(s)." -ForegroundColor Green
 
