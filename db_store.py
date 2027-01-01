@@ -341,6 +341,12 @@ def init_schema(database_url=None):
                 ON scan_jobs USING hnsw (brief_embedding halfvec_cosine_ops);
                 """
             )
+            cur.execute(
+                """
+                ALTER TABLE scan_jobs
+                ADD COLUMN IF NOT EXISTS job_type TEXT NOT NULL DEFAULT 'ai_discovery';
+                """
+            )
 
             cur.execute(
                 """
@@ -933,6 +939,7 @@ def create_scan_job(
     requested_by="analyst",
     visibility="link_only",
     initial_status="queued",
+    job_type="ai_discovery",
     database_url=None,
 ):
     title_clean = title.strip()
@@ -949,19 +956,20 @@ def create_scan_job(
             cur.execute(
                 """
                 INSERT INTO scan_jobs (
-                    slug, title, commissioning_brief, exclusion_rules,
+                    slug, job_type, title, commissioning_brief, exclusion_rules,
                     metadata_filters, job_config, status, progress_message,
                     requested_by, visibility, share_token, brief_embedding
                 )
                 VALUES (
-                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
                     %s::jsonb, %s::jsonb, %s, %s,
                     %s, %s, %s, %s
                 )
-                RETURNING id, slug, title, status, visibility, share_token, created_at;
+                RETURNING id, slug, job_type, title, status, visibility, share_token, created_at;
                 """,
                 (
                     slug,
+                    (job_type or "ai_discovery").strip(),
                     title_clean,
                     brief_clean,
                     exclusion_rules.strip(),
@@ -993,12 +1001,15 @@ def get_scan_job(job_id=None, slug=None, database_url=None):
             return dict(row) if row else None
 
 
-def list_scan_jobs(statuses=None, visibility=None, search_text="", limit=50, database_url=None):
+def list_scan_jobs(statuses=None, visibility=None, search_text="", job_types=None, limit=50, database_url=None):
     clauses = []
     params = []
     if statuses:
         clauses.append("status = ANY(%s)")
         params.append(list(statuses))
+    if job_types:
+        clauses.append("job_type = ANY(%s)")
+        params.append(list(job_types))
     if visibility:
         clauses.append("visibility = %s")
         params.append(visibility)
@@ -1012,7 +1023,7 @@ def list_scan_jobs(statuses=None, visibility=None, search_text="", limit=50, dat
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT id, slug, title, commissioning_brief, status, progress_pct,
+                SELECT id, slug, job_type, title, commissioning_brief, status, progress_pct,
                        progress_message, tokens_used, engines_used, counts_summary,
                        requested_by, visibility, share_token, error_message,
                        created_at, started_at, completed_at
