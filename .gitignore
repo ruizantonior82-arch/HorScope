@@ -1,0 +1,19 @@
+# All local data, API keys, caches & Zoho files
+data/
+output/
+context_docs/
+trained_model/
+engine/
+
+# Secrets & backups
+.env
+*.env
+*.bak
+*.tmp
+*.pkl
+
+# Python artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
