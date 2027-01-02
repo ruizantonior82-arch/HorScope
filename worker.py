@@ -14,6 +14,7 @@ import shutil
 import sys
 import traceback
 
+import numpy as np
 import pandas as pd
 
 import backend
@@ -113,14 +114,79 @@ def _hydrate_job_inputs(job_id, jcfg, data_dir, output_dir, log):
     return hydrated_source_file
 
 
-def _hydrate_pool_into_backend_cache(log):
-    df_pool = db_store.export_pool_dataframe(visibility="shared_pool")
+def _hydrate_pool_into_backend_cache(log, load_vectors=False, progress_callback=None):
+    if not load_vectors:
+        df_pool = db_store.export_pool_dataframe(visibility="shared_pool")
+        if df_pool.empty:
+            raise ValueError("Shared innovation pool in Neon Postgres is empty. Seed or upload scans first.")
+        df_pool["Combined Text"] = df_pool.apply(retrieval_engine.build_semantic_core_text, axis=1)
+        df_pool = df_pool[df_pool["Combined Text"].str.len() > 5].reset_index(drop=True)
+        backend.SYSTEM_CACHE["df"] = df_pool
+        log(f"Loaded {len(df_pool):,} shared innovations from Neon into backend.SYSTEM_CACHE.")
+        return df_pool
+
+    df_pool, base_vecs, trained_vecs, trained_tags = db_store.export_pool_dataframe(
+        visibility="shared_pool", include_worker_vectors=True
+    )
     if df_pool.empty:
         raise ValueError("Shared innovation pool in Neon Postgres is empty. Seed or upload scans first.")
+
     df_pool["Combined Text"] = df_pool.apply(retrieval_engine.build_semantic_core_text, axis=1)
-    df_pool = df_pool[df_pool["Combined Text"].str.len() > 5].reset_index(drop=True)
+    keep_mask = (df_pool["Combined Text"].str.len() > 5).tolist()
+    df_pool = df_pool[keep_mask].reset_index(drop=True)
+    base_vecs = [v for v, keep in zip(base_vecs, keep_mask) if keep]
+    trained_vecs = [v for v, keep in zip(trained_vecs, keep_mask) if keep]
+    trained_tags = [t for t, keep in zip(trained_tags, keep_mask) if keep]
+
     backend.SYSTEM_CACHE["df"] = df_pool
-    log(f"Loaded {len(df_pool):,} shared innovations from Neon into backend.SYSTEM_CACHE.")
+    if not backend.ensure_models_loaded(log, progress_callback):
+        raise RuntimeError("Failed to load SentenceTransformer / CrossEncoder models on worker.")
+
+    base_model = backend.SYSTEM_CACHE["base_model"]
+    trained_model = backend.SYSTEM_CACHE["trained_model"]
+    active_trained_tag = (os.environ.get("TRAINED_MODEL_REPO") or "").strip() or "all-MiniLM-L6-v2"
+
+    missing_base_idx = [i for i, v in enumerate(base_vecs) if v is None]
+    missing_trained_idx = [
+        i for i, (v, tag) in enumerate(zip(trained_vecs, trained_tags))
+        if v is None or tag != active_trained_tag
+    ]
+
+    texts = df_pool["Combined Text"].tolist()
+    updates_by_idx = {}
+
+    if missing_base_idx:
+        log(f"Encoding {len(missing_base_idx):,} missing base_embedding row(s)...")
+        new_base = retrieval_engine.encode_long_texts(base_model, [texts[i] for i in missing_base_idx])
+        for pos, row_i in enumerate(missing_base_idx):
+            base_vecs[row_i] = new_base[pos]
+            updates_by_idx.setdefault(row_i, [int(df_pool.at[row_i, "Neon ID"]), None, None, None])[1] = new_base[pos]
+
+    if missing_trained_idx:
+        if trained_model is base_model:
+            for row_i in missing_trained_idx:
+                trained_vecs[row_i] = base_vecs[row_i]
+                rec = updates_by_idx.setdefault(row_i, [int(df_pool.at[row_i, "Neon ID"]), None, None, None])
+                rec[2] = base_vecs[row_i]
+                rec[3] = active_trained_tag
+        else:
+            log(f"Encoding {len(missing_trained_idx):,} missing/stale trained_embedding row(s) ({active_trained_tag})...")
+            new_trained = retrieval_engine.encode_long_texts(trained_model, [texts[i] for i in missing_trained_idx])
+            for pos, row_i in enumerate(missing_trained_idx):
+                trained_vecs[row_i] = new_trained[pos]
+                rec = updates_by_idx.setdefault(row_i, [int(df_pool.at[row_i, "Neon ID"]), None, None, None])
+                rec[2] = new_trained[pos]
+                rec[3] = active_trained_tag
+
+    if updates_by_idx:
+        written = db_store.update_worker_embeddings([tuple(v) for v in updates_by_idx.values()])
+        log(f"Persisted {written:,} precomputed worker embedding(s) back to Neon.")
+    else:
+        log(f"Loaded all {len(df_pool):,} precomputed dual embeddings directly from Neon (0 rows encoded).")
+
+    backend.SYSTEM_CACHE["base_embeddings"] = np.ascontiguousarray(np.vstack(base_vecs), dtype=np.float32)
+    backend.SYSTEM_CACHE["trained_embeddings"] = np.ascontiguousarray(np.vstack(trained_vecs), dtype=np.float32)
+    backend.SYSTEM_CACHE["bm25_index"] = retrieval_engine.build_bm25_index(texts)
     return df_pool
 
 
@@ -312,9 +378,11 @@ def execute_job(job_id):
         _hydrate_trained_model_if_configured(exec_dir, log)
         hydrated_source_file = _hydrate_job_inputs(job_id, jcfg, data_dir, output_dir, log)
 
-        # Hydrate Neon innovation pool for all jobs that query or reference the internal database
-        if job_type in ("ai_discovery", "scorpio", "cancer", "micro_report"):
-            _hydrate_pool_into_backend_cache(log)
+        # Hydrate Neon innovation pool (plus precomputed dual embeddings for retrieval jobs)
+        if job_type in ("ai_discovery", "scorpio"):
+            _hydrate_pool_into_backend_cache(log, load_vectors=True, progress_callback=progress)
+        elif job_type in ("cancer", "micro_report"):
+            _hydrate_pool_into_backend_cache(log, load_vectors=False)
 
         before_snap = _snapshot_output_dir(output_dir)
 
