@@ -149,6 +149,20 @@ def delete_asset(asset_group, filename, database_url=None):
     return deleted > 0
 
 
+def delete_assets_by_prefix(asset_group, prefix, database_url=None):
+    if not prefix or not str(prefix).strip():
+        raise ValueError("prefix is required to prevent accidental mass deletion.")
+    with db_store.get_connection(database_url, register_vec=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM workspace_assets WHERE asset_group = %s AND filename LIKE %s;",
+                (asset_group, f"{prefix}%"),
+            )
+            deleted = cur.rowcount
+        conn.commit()
+    return deleted
+
+
 def hydrate_workspace_to_disk(data_dir, context_docs_dir, database_url=None):
     """Downloads all data_ref and context_doc assets from Neon onto local disk for worker.py."""
     os.makedirs(data_dir, exist_ok=True)

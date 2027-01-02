@@ -314,14 +314,60 @@ def page_registry(database_url, is_admin):
             st.markdown("**Direct Shareable Delivery Link:**")
             st.code(share_url, language="text")
 
-            sheets, artifacts = portal_helpers.load_excel_sheets_from_artifacts(
-                job_id_str, database_url=database_url
-            )
-            _render_download_buttons(artifacts, key_prefix=f"reg_{job_id_str}", database_url=database_url)
+            meta_artifacts = db_store.list_scan_artifacts(job_id=job_id_str, database_url=database_url)
+            if meta_artifacts:
+                art_summary = " | ".join(
+                    f"`{a['filename']}` ({max(1, int(a['size_bytes'] / 1024))} KB)" for a in meta_artifacts
+                )
+                st.caption(f"Stored deliverables: {art_summary}")
 
-            if "Curated_Shortlist" in sheets:
-                st.markdown("**Shortlist Preview**")
-                st.dataframe(sheets["Curated_Shortlist"], use_container_width=True, hide_index=True)
+            is_loaded = st.session_state.get("active_registry_job_id") == job_id_str
+            if not is_loaded:
+                if st.button("Load Downloads & Workbook Preview", key=f"load_reg_{job_id_str}", type="primary"):
+                    sheets, artifacts = portal_helpers.load_excel_sheets_from_artifacts(
+                        job_id_str, database_url=database_url
+                    )
+                    st.session_state["active_registry_job_id"] = job_id_str
+                    st.session_state["active_registry_sheets"] = sheets
+                    st.session_state["active_registry_artifacts"] = artifacts
+                    st.rerun()
+            else:
+                sheets = st.session_state.get("active_registry_sheets") or {}
+                artifacts = st.session_state.get("active_registry_artifacts") or meta_artifacts
+                _render_download_buttons(artifacts, key_prefix=f"reg_{job_id_str}", database_url=database_url)
+
+                if sheets:
+                    sheet_names = list(sheets.keys())
+                    default_s_idx = sheet_names.index("Curated_Shortlist") if "Curated_Shortlist" in sheet_names else 0
+                    chosen_sheet = st.selectbox(
+                        "Preview Sheet",
+                        sheet_names,
+                        index=default_s_idx,
+                        key=f"reg_sheet_sel_{job_id_str}",
+                    )
+                    df_preview = sheets[chosen_sheet]
+                    st.dataframe(df_preview, use_container_width=True, hide_index=True)
+
+                    if is_admin and not df_preview.empty:
+                        if st.button(
+                            f"Commit '{chosen_sheet}' Findings to Shared Neon Pool (PII-Scrubbed)",
+                            key=f"commit_pool_{job_id_str}",
+                        ):
+                            try:
+                                res = db_store.ingest_dataframe_to_pool(
+                                    df=df_preview,
+                                    filename=f"registry_commit_{job['slug']}_{chosen_sheet}.xlsx",
+                                    uploaded_by="registry_commit",
+                                    visibility="shared_pool",
+                                    database_url=database_url,
+                                )
+                                pii_txt = ", ".join(res["pii_columns_dropped"]) if res["pii_columns_dropped"] else "None"
+                                st.success(
+                                    f"Committed to Neon pool: +{res['rows_inserted']} new | "
+                                    f"{res['rows_merged']} merged | {res['rows_skipped']} skipped | PII dropped: {pii_txt}"
+                                )
+                            except Exception as exc:
+                                st.error(str(exc))
 
             if is_admin:
                 st.divider()

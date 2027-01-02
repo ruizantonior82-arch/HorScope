@@ -442,6 +442,10 @@ def execute_job(job_id):
             error_message="",
             mark_completed=True,
         )
+        if final_status == "completed":
+            removed = workspace_store.delete_assets_by_prefix("job_input", f"{job_id}/")
+            if removed:
+                print(f"Pruned {removed} temporary job_input asset(s) for job {job_id}.", flush=True)
         print(f"DONE [{final_status}] {final_msg} | Tokens: {usage['total_tokens']:,}", flush=True)
 
     except Exception as exc:
