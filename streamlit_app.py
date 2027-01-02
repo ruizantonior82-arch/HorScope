@@ -15,7 +15,7 @@ import llm_client
 import portal_helpers
 import proactive_radar
 import transcript_scanner
-from portal_pages import core_tools
+from portal_pages import core_tools, reports_and_reviews
 
 st.set_page_config(
     page_title="HorScope | Market Intelligence Portal",
@@ -848,6 +848,9 @@ def main():
                 "Cancer (Gap Filler)",
                 "Libra (Company Ranking)",
                 "Sagittarius (Theme Clustering)",
+                "Macro Report",
+                "Micro Report (Deep-Dive)",
+                "User Reviews",
                 "Search & Grow Pool",
                 "Transcript-to-Scan",
                 "Proactive Market Radar",
@@ -917,6 +920,12 @@ def main():
         core_tools.render_libra_page(database_url, is_admin)
     elif nav == "Sagittarius (Theme Clustering)":
         core_tools.render_sagittarius_page(database_url, is_admin)
+    elif nav == "Macro Report":
+        reports_and_reviews.render_macro_report_page(database_url, is_admin)
+    elif nav == "Micro Report (Deep-Dive)":
+        reports_and_reviews.render_micro_report_page(database_url, is_admin)
+    elif nav == "User Reviews":
+        reports_and_reviews.render_user_reviews_page(database_url, is_admin)
     elif nav == "Search & Grow Pool":
         page_search_and_upload(database_url, is_admin)
     elif nav == "Transcript-to-Scan":
