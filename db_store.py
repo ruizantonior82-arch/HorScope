@@ -15,7 +15,11 @@ import time
 
 import numpy as np
 import pandas as pd
+import atexit
+import threading
+
 import psycopg
+from psycopg_pool import ConnectionPool
 from pgvector import HalfVector
 from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
@@ -82,12 +86,45 @@ def get_database_url(explicit_url=None):
     return url
 
 
+_POOLS = {}
+_POOLS_LOCK = threading.Lock()
+
+
+def _close_all_pools():
+    with _POOLS_LOCK:
+        for pool in _POOLS.values():
+            try:
+                pool.close()
+            except Exception:
+                pass
+        _POOLS.clear()
+
+
+atexit.register(_close_all_pools)
+
+
+def _get_pool(url, register_vec=True):
+    key = (url, bool(register_vec))
+    with _POOLS_LOCK:
+        pool = _POOLS.get(key)
+        if pool is None:
+            pool = ConnectionPool(
+                conninfo=url,
+                min_size=0,
+                max_size=6,
+                max_idle=120,
+                open=True,
+                check=ConnectionPool.check_connection,
+                configure=(register_vector if register_vec else None),
+                kwargs={"row_factory": dict_row, "prepare_threshold": None},
+            )
+            _POOLS[key] = pool
+        return pool
+
+
 def get_connection(database_url=None, register_vec=True):
     url = get_database_url(database_url)
-    conn = psycopg.connect(url, row_factory=dict_row)
-    if register_vec:
-        register_vector(conn)
-    return conn
+    return _get_pool(url, register_vec=register_vec).connection()
 
 
 def get_embedder():
@@ -291,6 +328,14 @@ def init_schema(database_url=None):
                 ON innovations USING gin (to_tsvector('english', combined_text));
                 """
             )
+            cur.execute(
+                f"""
+                ALTER TABLE innovations
+                ADD COLUMN IF NOT EXISTS base_embedding halfvec({EMBED_DIM}),
+                ADD COLUMN IF NOT EXISTS trained_embedding halfvec({EMBED_DIM}),
+                ADD COLUMN IF NOT EXISTS trained_model_tag TEXT NOT NULL DEFAULT '';
+                """
+            )
 
             cur.execute(
                 """
@@ -394,6 +439,28 @@ def init_schema(database_url=None):
                 """
                 CREATE INDEX IF NOT EXISTS idx_doc_chunks_emb
                 ON document_chunks USING hnsw (embedding halfvec_cosine_ops);
+                """
+            )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspace_assets (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    asset_group TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    size_bytes INT NOT NULL,
+                    file_bytes BYTEA NOT NULL,
+                    updated_by TEXT NOT NULL DEFAULT 'analyst',
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (asset_group, filename)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_workspace_assets_group
+                ON workspace_assets (asset_group);
                 """
             )
         conn.commit()
@@ -618,7 +685,7 @@ def ingest_dataframe_to_pool(
                                 care_setting = %s, clinical_specialty = %s, ai_flag = %s,
                                 maturity = %s, costs = %s, website = %s,
                                 extra_attributes = %s::jsonb, combined_text = %s,
-                                embedding = %s, updated_at = NOW()
+                                embedding = %s, base_embedding = NULL, trained_embedding = NULL, trained_model_tag = '', updated_at = NOW()
                             WHERE id = %s;
                             """,
                             (
@@ -772,9 +839,14 @@ def get_pool_stats(database_url=None):
     }
 
 
-def export_pool_dataframe(visibility="shared_pool", owner_id=None, database_url=None):
-    """Exports the Neon pool as a standard HorScope DataFrame for worker.py retrieval."""
-    with get_connection(database_url, register_vec=False) as conn:
+def export_pool_dataframe(
+    visibility="shared_pool",
+    owner_id=None,
+    include_worker_vectors=False,
+    database_url=None,
+):
+    """Exports the Neon pool as a standard HorScope DataFrame (and optional precomputed worker vectors)."""
+    with get_connection(database_url, register_vec=bool(include_worker_vectors)) as conn:
         with conn.cursor() as cur:
             if owner_id and owner_id != "shared":
                 cur.execute(
@@ -793,9 +865,13 @@ def export_pool_dataframe(visibility="shared_pool", owner_id=None, database_url=
             rows = cur.fetchall()
 
     if not rows:
-        return pd.DataFrame()
+        return (pd.DataFrame(), [], [], []) if include_worker_vectors else pd.DataFrame()
 
     records = []
+    base_vecs = []
+    trained_vecs = []
+    trained_tags = []
+
     for r in rows:
         item = {display_col: r.get(db_col, "") for db_col, display_col in CANONICAL_DB_FIELDS.items()}
         item["Combined Text"] = r.get("combined_text") or ""
@@ -806,7 +882,43 @@ def export_pool_dataframe(visibility="shared_pool", owner_id=None, database_url=
                 item[ek] = ev
         records.append(item)
 
-    return pd.DataFrame(records)
+        if include_worker_vectors:
+            bv = r.get("base_embedding")
+            tv = r.get("trained_embedding")
+            base_vecs.append(bv.to_numpy().astype(np.float32) if bv is not None else None)
+            trained_vecs.append(tv.to_numpy().astype(np.float32) if tv is not None else None)
+            trained_tags.append(str(r.get("trained_model_tag") or ""))
+
+    df_out = pd.DataFrame(records)
+    if include_worker_vectors:
+        return df_out, base_vecs, trained_vecs, trained_tags
+    return df_out
+
+
+def update_worker_embeddings(updates, database_url=None):
+    """
+    Batch-writes precomputed SentenceTransformer vectors back into Neon innovations.
+    Each entry in `updates` is a tuple: (neon_id, base_vec_or_None, trained_vec_or_None, trained_model_tag_or_None).
+    """
+    if not updates:
+        return 0
+    with get_connection(database_url, register_vec=True) as conn:
+        with conn.cursor() as cur:
+            for neon_id, base_vec, trained_vec, trained_tag in updates:
+                bv = HalfVector(np.asarray(base_vec, dtype=np.float32).tolist()) if base_vec is not None else None
+                tv = HalfVector(np.asarray(trained_vec, dtype=np.float32).tolist()) if trained_vec is not None else None
+                cur.execute(
+                    """
+                    UPDATE innovations
+                    SET base_embedding = COALESCE(%s, base_embedding),
+                        trained_embedding = COALESCE(%s, trained_embedding),
+                        trained_model_tag = CASE WHEN %s IS NOT NULL THEN %s ELSE trained_model_tag END
+                    WHERE id = %s;
+                    """,
+                    (bv, tv, trained_tag, trained_tag, int(neon_id)),
+                )
+        conn.commit()
+    return len(updates)
 
 
 def hybrid_search_pool(
