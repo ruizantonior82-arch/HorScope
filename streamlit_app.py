@@ -15,7 +15,7 @@ import llm_client
 import portal_helpers
 import proactive_radar
 import transcript_scanner
-from portal_pages import core_tools, reports_and_reviews
+from portal_pages import core_tools, reports_and_reviews, agents_and_prompts
 
 st.set_page_config(
     page_title="HorScope | Market Intelligence Portal",
@@ -851,6 +851,8 @@ def main():
                 "Macro Report",
                 "Micro Report (Deep-Dive)",
                 "User Reviews",
+                "Agent Factory & Custom Agents",
+                "Prompt Manager & Context Docs",
                 "Search & Grow Pool",
                 "Transcript-to-Scan",
                 "Proactive Market Radar",
@@ -926,6 +928,10 @@ def main():
         reports_and_reviews.render_micro_report_page(database_url, is_admin)
     elif nav == "User Reviews":
         reports_and_reviews.render_user_reviews_page(database_url, is_admin)
+    elif nav == "Agent Factory & Custom Agents":
+        agents_and_prompts.render_agent_factory_page(database_url, is_admin)
+    elif nav == "Prompt Manager & Context Docs":
+        agents_and_prompts.render_prompts_and_docs_page(database_url, is_admin)
     elif nav == "Search & Grow Pool":
         page_search_and_upload(database_url, is_admin)
     elif nav == "Transcript-to-Scan":
